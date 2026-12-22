@@ -1,10 +1,11 @@
 {
-  "last_update_id": 7569976,
+  "last_update_id": 7570184,
   "pending": {
     "795182722": {
-      "file_id": "AgACAgIAAxkBAAMRayrImYUYQqvs8wvOfl_Hq2AybD0AAqcmaxtLIFhJl4bfQblPiZMBAAMCAAN5AAM9BA",
+      "file_id": "AgACAgIAAxkBAANxayrSoRKLfdDYwPBEjabwqj0GO-8AAucmaxtLIFhJ4KEs7dhWoaQBAAMCAAN5AAM9BA",
       "caption": "",
       "awaiting_time": false
     }
-  }
+  },
+  "batch": {}
 }
