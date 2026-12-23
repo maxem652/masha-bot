@@ -45,17 +45,17 @@ BTN_BATCH_DONE = "✅ Готово, настроить время"
 BTN_BATCH_CANCEL = "❌ Отменить пачку"
 
 HELP_TEXT = (
-    "Привет! Я бот для ваших милых открыток и сообщений 💌\n\n"
-    "Как мной пользоваться:\n"
-    "• Отправь **1 картинку** (можно с подписью) — я спрошу, когда её отправить.\n"
-    "• Нажми **«📦 Загрузить пачку фото»** — закинь сразу 50–100 фото, "
-    "потом нажми **«✅ Готово, настроить время»**, и я буду слать по 1 в день в нужное время.\n"
-    "• Отправь **обычный текст** — я сразу перешлю его второй половинке.\n\n"
+    "Привет! Я помогу отправлять друг другу открытки и тёплые сообщения по расписанию 💌\n\n"
+    "Как это работает:\n"
+    "— Пришли фото (можно с подписью), и я спрошу, когда его отправить.\n"
+    "— Если хочешь загрузить сразу много фото, нажми «📦 Загрузить пачку фото», отправь всё нужное, "
+    "а потом нажми «✅ Готово, настроить время» — буду присылать по одной в день в выбранное время.\n"
+    "— Напиши обычное сообщение, и я сразу перешлю его.\n\n"
     "Команды:\n"
-    "/queue — показать запланированные открытки\n"
-    "/cancel — отменить последнюю (или `/cancel 1` по номеру)\n"
-    "/cancel_all — отменить все твои запланированные открытки\n"
-    "/help — эта подсказка"
+    "/queue — посмотреть запланированные открытки\n"
+    "/cancel — отменить последнюю (или /cancel 1 по номеру)\n"
+    "/cancel_all — отменить все запланированные открытки\n"
+    "/help — показать эту подсказку"
 )
 
 
@@ -92,21 +92,61 @@ def load_json(path: Path, default: Any) -> Any:
 
 
 def save_json(path: Path, data: Any) -> None:
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp_path.replace(path)
 
 
-def tg_call(bot_token: str, method: str, payload: dict[str, Any] | None = None, http_method: str = "POST") -> Any:
+def tg_call(
+    bot_token: str,
+    method: str,
+    payload: dict[str, Any] | None = None,
+    http_method: str = "POST",
+    max_retries: int = 6,
+) -> Any:
     url = f"https://api.telegram.org/bot{bot_token}/{method}"
-    if http_method == "GET":
-        resp = requests.get(url, params=payload or {}, timeout=30)
-    else:
-        resp = requests.post(url, json=payload or {}, timeout=30)
-    if not resp.ok:
-        raise RuntimeError(f"Telegram API {method} ({resp.status_code}): {resp.text}")
-    data = resp.json()
-    if not data.get("ok"):
-        raise RuntimeError(f"Telegram API {method} вернул ok=false: {data}")
-    return data["result"]
+    for attempt in range(1, max_retries + 1):
+        try:
+            if http_method == "GET":
+                resp = requests.get(url, params=payload or {}, timeout=30)
+            else:
+                resp = requests.post(url, json=payload or {}, timeout=30)
+        except requests.RequestException as exc:
+            if attempt == max_retries:
+                raise RuntimeError(f"Telegram API {method} сетевая ошибка: {exc}") from exc
+            wait_sec = min(10, attempt * 2)
+            print(f"Сетевая ошибка Telegram API {method} (попытка {attempt}/{max_retries}), жду {wait_sec} сек...")
+            time.sleep(wait_sec)
+            continue
+
+        if resp.status_code == 429:
+            retry_after = 5.0
+            try:
+                err_data = resp.json()
+                retry_after = float((err_data.get("parameters") or {}).get("retry_after", 5))
+            except (ValueError, TypeError):
+                pass
+            wait_sec = max(1.0, retry_after) + 1.0
+            if attempt == max_retries:
+                raise RuntimeError(f"Telegram API {method} (429): превышено число попыток — {resp.text}")
+            print(f"Telegram 429 ({method}): лимит запросов, жду {wait_sec:.1f} сек (попытка {attempt}/{max_retries})...")
+            time.sleep(wait_sec)
+            continue
+
+        if resp.status_code in (500, 502, 503, 504) and attempt < max_retries:
+            wait_sec = min(10, attempt * 2)
+            print(f"Telegram {resp.status_code} ({method}): временная ошибка, жду {wait_sec} сек...")
+            time.sleep(wait_sec)
+            continue
+
+        if not resp.ok:
+            raise RuntimeError(f"Telegram API {method} ({resp.status_code}): {resp.text}")
+        data = resp.json()
+        if not data.get("ok"):
+            raise RuntimeError(f"Telegram API {method} вернул ok=false: {data}")
+        return data["result"]
+
+    raise RuntimeError(f"Telegram API {method}: не удалось выполнить запрос после {max_retries} попыток")
 
 
 def send_text(
@@ -211,7 +251,7 @@ def parse_custom_time(text: str) -> datetime | None:
 
 def format_local(iso_utc: str) -> str:
     dt = datetime.fromisoformat(iso_utc).astimezone(LOCAL_TZ)
-    return dt.strftime("%d.%m в %H:%M МСК")
+    return dt.strftime("%d.%m.%Y в %H:%M МСК")
 
 
 def time_buttons_markup() -> dict[str, Any]:
@@ -301,6 +341,38 @@ def enqueue_batch(
     return format_local(first_dt.isoformat()), format_local(last_dt.isoformat())
 
 
+def send_batch_confirmation(
+    bot_token: str,
+    chat_id: str,
+    items: list[dict[str, str]],
+    first_utc: datetime,
+    first_str: str,
+    last_str: str,
+) -> None:
+    total = len(items)
+    time_hm = first_utc.astimezone(LOCAL_TZ).strftime("%H:%M")
+    send_text(
+        bot_token,
+        chat_id,
+        f"Готово! Запланировано {total} фото — по 1 в день в {time_hm} МСК 💌",
+        reply_markup=main_reply_keyboard(),
+    )
+    if not items:
+        return
+
+    first_item = items[0]
+    first_note = f"\n«{first_item['caption'][:120]}»" if first_item.get("caption") else ""
+    first_label = f"Открытка (1 из 1): {first_str}{first_note}" if total == 1 else f"Первая открытка (1 из {total}): {first_str}{first_note}"
+    send_photo_by_file_id(bot_token, chat_id, first_item["file_id"], caption=first_label)
+
+    if total > 1:
+        time.sleep(0.5)
+        last_item = items[-1]
+        last_note = f"\n«{last_item['caption'][:120]}»" if last_item.get("caption") else ""
+        last_label = f"Последняя открытка ({total} из {total}): {last_str}{last_note}"
+        send_photo_by_file_id(bot_token, chat_id, last_item["file_id"], caption=last_label)
+
+
 def show_queue(bot_token: str, chat_id: str, queue: list[dict[str, Any]]) -> None:
     my_items = [q for q in queue if q.get("sender_id") == chat_id]
     if not my_items:
@@ -310,7 +382,7 @@ def show_queue(bot_token: str, chat_id: str, queue: list[dict[str, Any]]) -> Non
     send_text(
         bot_token,
         chat_id,
-        f"Запланировано открыток: **{len(my_items)} шт.**",
+        f"Запланировано открыток: {len(my_items)} шт.",
         reply_markup=main_reply_keyboard(),
     )
     for i, item in enumerate(my_items, start=1):
@@ -321,8 +393,13 @@ def show_queue(bot_token: str, chat_id: str, queue: list[dict[str, Any]]) -> Non
                 [{"text": "❌ Отменить эту", "callback_data": f"delone:{item['id']}"}]
             ]
         }
-        send_photo_by_file_id(bot_token, chat_id, item["file_id"], caption=caption, reply_markup=markup)
-        time.sleep(0.1)
+        try:
+            send_photo_by_file_id(bot_token, chat_id, item["file_id"], caption=caption, reply_markup=markup)
+        except RuntimeError as exc:
+            print(f"Не удалось отправить фото #{i} из очереди: {exc}", file=sys.stderr)
+            send_text(bot_token, chat_id, f"{caption}\n(не удалось загрузить фото)", reply_markup=markup)
+        if i < len(my_items):
+            time.sleep(1.0)
 
 
 def cancel_from_queue(bot_token: str, chat_id: str, text: str, queue: list[dict[str, Any]]) -> bool:
@@ -384,10 +461,9 @@ def handle_message(
         send_text(
             bot_token,
             chat_id,
-            "📦 **Режим загрузки пачки включён!**\n\n"
-            "Присылай сколько угодно фото (хоть 50, хоть 100 штук — можно альбомами по 10 или по одному).\n"
-            "Меню времени сейчас мешать НЕ будет.\n\n"
-            "Когда закончишь, нажми **«✅ Готово, настроить время»** ниже.",
+            "📦 Режим загрузки пачки включён!\n\n"
+            "Присылай сколько угодно фото — хоть 50, хоть 500 (альбомами или по одному). Я буду тихо их собирать.\n\n"
+            "Когда отправишь все, нажми «✅ Готово, настроить время» ниже.",
             reply_markup=batch_reply_keyboard(),
         )
         return True
@@ -412,7 +488,7 @@ def handle_message(
         send_text(
             bot_token,
             chat_id,
-            f"Отлично! Загружено **{count} фото** 📸\n\n"
+            f"Отлично! Загружено {count} фото 📸\n\n"
             "Во сколько каждый день отправлять по одной штуке?",
             reply_markup=batch_time_buttons_markup(),
         )
@@ -439,7 +515,7 @@ def handle_message(
         send_text(
             bot_token,
             chat_id,
-            f"Точно отменить **все {len(my_items)}** твоих запланированных открыток?",
+            f"Точно отменить все {len(my_items)} твоих запланированных открыток?",
             reply_markup=confirm_markup,
         )
         return False
@@ -481,21 +557,13 @@ def handle_message(
             send_text(
                 bot_token,
                 chat_id,
-                "Не понял время 😅 Напиши по Москве: `06:30` (каждый день в 06:30) или `25.12 06:00` (старт 25 декабря в 06:00).",
+                "Не понял время 😅 Напиши по Москве: 06:30 (каждый день в 06:30) или 25.12 06:00 (старт 25 декабря в 06:00).",
             )
             return False
         items = batch["items"]
         first_str, last_str = enqueue_batch(queue, chat_id, partner_id, items, first_utc)
         batches.pop(chat_id, None)
-        time_hm = first_utc.astimezone(LOCAL_TZ).strftime("%H:%M")
-        send_text(
-            bot_token,
-            chat_id,
-            f"Готово! Запланировано **{len(items)} фото** — по 1 в день в **{time_hm} МСК** 💌\n"
-            f"Первая: {first_str}\n"
-            f"Последняя: {last_str}",
-            reply_markup=main_reply_keyboard(),
-        )
+        send_batch_confirmation(bot_token, chat_id, items, first_utc, first_str, last_str)
         return True
 
     # Если ждём ввод времени для 1 фото
@@ -579,7 +647,7 @@ def handle_callback(
         send_text(
             bot_token,
             chat_id,
-            f"Готово! Удалено открыток: **{removed} шт.** Твоя очередь пуста 🗑",
+            f"Готово! Удалено открыток: {removed} шт. Твоя очередь пуста 🗑",
             reply_markup=main_reply_keyboard(),
         )
         return removed > 0
@@ -605,8 +673,8 @@ def handle_callback(
                 bot_token,
                 chat_id,
                 "Напиши ежедневное время по Москве:\n"
-                "• `06:30` — по 1 фото каждый день в 06:30\n"
-                "• `25.12 06:00` — старт 25 декабря и дальше каждый день в 06:00",
+                "— 06:30 (по 1 фото каждый день в 06:30)\n"
+                "— 25.12 06:00 (старт 25 декабря и дальше каждый день в 06:00)",
             )
             return True
 
@@ -618,16 +686,8 @@ def handle_callback(
         items = batch["items"]
         first_str, last_str = enqueue_batch(queue, chat_id, partner_id, items, first_utc)
         batches.pop(chat_id, None)
-        time_hm = first_utc.astimezone(LOCAL_TZ).strftime("%H:%M")
         safe_answer_callback(bot_token, cb_id, "Запланировано!")
-        send_text(
-            bot_token,
-            chat_id,
-            f"Готово! Запланировано **{len(items)} фото** — по 1 в день в **{time_hm} МСК** 💌\n"
-            f"Первая: {first_str}\n"
-            f"Последняя: {last_str}",
-            reply_markup=main_reply_keyboard(),
-        )
+        send_batch_confirmation(bot_token, chat_id, items, first_utc, first_str, last_str)
         return True
 
     # --- Кнопки для 1 фото ---
@@ -739,42 +799,71 @@ def run_once(bot_token: str, user1: str, user2: str) -> None:
     dirty_batch_chats: set[str] = set()
 
     last_uid = int(state.get("last_update_id", 0))
-    params: dict[str, Any] = {
-        "timeout": 0,
-        "allowed_updates": json.dumps(["message", "callback_query"]),
-    }
-    if last_uid > 0:
-        params["offset"] = last_uid + 1
+    total_updates = 0
+    try:
+        while True:
+            params: dict[str, Any] = {
+                "timeout": 0,
+                "limit": 100,
+                "allowed_updates": json.dumps(["message", "callback_query"]),
+            }
+            if last_uid > 0:
+                params["offset"] = last_uid + 1
 
-    updates = tg_call(bot_token, "getUpdates", params, http_method="GET")
-    for upd in updates:
-        uid = int(upd.get("update_id", 0))
-        if uid > last_uid:
-            last_uid = uid
-            state["last_update_id"] = last_uid
+            updates = tg_call(bot_token, "getUpdates", params, http_method="GET")
+            if not updates:
+                break
+            total_updates += len(updates)
+
+            for upd in updates:
+                uid = int(upd.get("update_id", 0))
+                if uid > last_uid:
+                    last_uid = uid
+                    state["last_update_id"] = last_uid
+                    state_changed = True
+
+                msg = upd.get("message")
+                chat_key = str(((msg or {}).get("chat") or {}).get("id", "")).strip()
+                active_batch = (state.get("batch") or {}).get(chat_key)
+                is_batch_photo = bool(msg and msg.get("photo") and active_batch is not None and not active_batch.get("awaiting_time"))
+
+                # Для команд и кнопок сохраняем offset сразу до обработки (чтобы длинные команды не повторялись),
+                # а фото в режиме пачки копим в памяти и сохраняем порциями по 100 шт. для скорости
+                if not is_batch_photo:
+                    save_json(STATE_PATH, state)
+                    state_changed = False
+
+                if msg is not None:
+                    if handle_message(bot_token, msg, user1, user2, state, queue, dirty_batch_chats):
+                        state_changed = True
+                        queue_changed = True
+                elif "callback_query" in upd:
+                    if handle_callback(bot_token, upd["callback_query"], user1, user2, state, queue):
+                        state_changed = True
+                        queue_changed = True
+
+            if state_changed:
+                save_json(STATE_PATH, state)
+                state_changed = False
+            if queue_changed:
+                save_json(QUEUE_PATH, queue)
+                queue_changed = False
+
+            if len(updates) < 100:
+                break
+
+        if update_batch_status_messages(bot_token, state, idle_seconds=5.0):
             state_changed = True
 
-        if "message" in upd:
-            if handle_message(bot_token, upd["message"], user1, user2, state, queue, dirty_batch_chats):
-                state_changed = True
-                queue_changed = True
-        elif "callback_query" in upd:
-            if handle_callback(bot_token, upd["callback_query"], user1, user2, state, queue):
-                state_changed = True
-                queue_changed = True
+        if flush_due_queue(bot_token, queue):
+            queue_changed = True
+    finally:
+        if state_changed:
+            save_json(STATE_PATH, state)
+        if queue_changed:
+            save_json(QUEUE_PATH, queue)
 
-    if update_batch_status_messages(bot_token, state, idle_seconds=5.0):
-        state_changed = True
-
-    if flush_due_queue(bot_token, queue):
-        queue_changed = True
-
-    if state_changed:
-        save_json(STATE_PATH, state)
-    if queue_changed:
-        save_json(QUEUE_PATH, queue)
-
-    print(f"Проверено обновлений: {len(updates)} | В очереди: {len(queue)}")
+    print(f"Проверено обновлений: {total_updates} | В очереди: {len(queue)}")
 
 
 def main() -> int:
